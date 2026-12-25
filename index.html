@@ -171,7 +171,7 @@ footer{color:var(--faint);font-size:12px;max-width:90ch}
     <div class="deck">
       <div class="field"><label for="minOcc">Min hits of a losing digit</label><input id="minOcc" type="number" min="1" max="20" value="2"></div>
       <div class="field"><label for="maxRep">Repeats allowed (0 = none)</label><input id="maxRep" type="number" min="0" max="5" value="0"></div>
-      <div class="field"><label for="wsurl">Deriv WebSocket URL</label><input id="wsurl" type="text" value="wss://ws.derivws.com/websockets/v3?app_id=1089" spellcheck="false"></div>
+      <div class="field"><label for="wsurl">Deriv WebSocket URL</label><input id="wsurl" type="text" value="wss://api.derivws.com/trading/v1/options/ws/public" spellcheck="false"></div>
     </div>
   </details>
   <p class="hint" id="rule"></p>
@@ -216,7 +216,7 @@ footer{color:var(--faint);font-size:12px;max-width:90ch}
   <div class="verdict" id="verdict">Pick a market to test the rule on its recent history.</div>
 </section>
 
-<footer>Analysis uses the last digit of each tick. A contract is bought on the tick after an entry digit appears and settles on the following tick. Synthetic index digits are generated randomly, so a pattern that held in the last 100 ticks can end at any time; read the backtest before trusting a signal and keep a stop loss set.</footer>
+<footer>Analysis uses the last digit of each tick. Trades are judged on the very next tick after an entry digit; if your buy goes through late it settles on a later tick and these figures do not apply. Synthetic index digits are generated randomly, so a pattern that held in the last 100 ticks can end at any time; read the backtest before trusting a signal and keep a stop loss set.</footer>
 </div>
 
 <script>
@@ -227,7 +227,7 @@ const MARKETS=[['R_10','Volatility 10'],['R_25','Volatility 25'],['R_50','Volati
   ['1HZ50V','Volatility 50 (1s)'],['1HZ75V','Volatility 75 (1s)'],['1HZ90V','Volatility 90 (1s)'],['1HZ100V','Volatility 100 (1s)']];
 const NAME=Object.fromEntries(MARKETS);
 const PAYOUT=0.965, WINDOW=100, HISTORY=1000;
-const S={side:'over',barrier:1,minOcc:2,maxRep:0,sym:'R_100',demo:false,ws:null,subId:null,digits:[],pip:{},scan:[],pend:false,paper:{w:0,l:0},demoTimer:null,hist:{}};
+const S={side:'over',barrier:1,minOcc:2,maxRep:0,sym:'R_100',demo:false,ws:null,subId:null,digits:[],pip:{},scan:[],pend:false,paper:{w:0,l:0},demoTimer:null,hist:{},gen:0,lastEpoch:0,lastMsg:0,lastTick:0,connecting:false,retryTimer:null,scanning:false,err:''};
 const $=id=>document.getElementById(id);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
 
@@ -279,16 +279,19 @@ const rnd=()=>Math.floor(Math.random()*10);
 const demoDigits=n=>Array.from({length:n},rnd);
 function setConn(kind,txt){const c=$('conn');c.className='pill '+kind;$('connTxt').textContent=txt}
 let reqId=1; const pend=new Map();
-function openWS(){
+const FALLBACKS=['wss://api.derivws.com/trading/v1/options/ws/public','wss://ws.derivws.com/websockets/v3?app_id=1089','wss://ws.binaryws.com/websockets/v3?app_id=1089'];
+function openWS(url){
   return new Promise((res,rej)=>{
-    let ws; try{ws=new WebSocket($('wsurl').value.trim())}catch(e){return rej(e)}
-    const to=setTimeout(()=>{try{ws.close()}catch(_){};rej(new Error('timeout'))},6000);
+    let ws; try{ws=new WebSocket(url)}catch(e){return rej(e)}
+    const to=setTimeout(()=>{try{ws.close()}catch(_){};rej(new Error('timeout'))},8000);
     ws.onopen=()=>{clearTimeout(to);res(ws)};
-    ws.onerror=()=>{clearTimeout(to);rej(new Error('socket error'))};
-    ws.onclose=()=>{if(S.ws===ws&&!S.demo){S.ws=null;setConn('','disconnected')}};
+    ws.onerror=()=>{clearTimeout(to);rej(new Error('socket refused'))};
+    ws.onclose=()=>{clearTimeout(to);rej(new Error('socket closed'));if(S.ws===ws)lost('disconnected')};
     ws.onmessage=ev=>{
+      if(S.ws!==ws)return;
       let m;try{m=JSON.parse(ev.data)}catch(_){return}
-      if(m.msg_type==='tick'&&m.tick){ if(m.subscription)S.subId=m.subscription.id; onTick(m.tick); }
+      S.lastMsg=Date.now();
+      if(m.msg_type==='tick'&&m.tick&&!m.error)onTick(m.tick);
       const p=m.req_id&&pend.get(m.req_id);
       if(p){pend.delete(m.req_id);clearTimeout(p.to); m.error?p.rej(new Error(m.error.message)):p.res(m);}
     };
@@ -301,31 +304,71 @@ function send(obj){
     pend.set(id,{res,rej,to}); S.ws.send(JSON.stringify({...obj,req_id:id}));
   });
 }
-async function goLive(){
-  stopDemo(); setConn('','connecting…');
-  try{ S.ws=await openWS(); S.demo=false; setConn('live','LIVE · Deriv'); }
-  catch(e){ S.ws=null; S.demo=true; setConn('demo','DEMO · simulated random digits'); }
-  watch(S.sym);
+function closeWS(){
+  const ws=S.ws; S.ws=null;
+  pend.forEach(p=>{clearTimeout(p.to);p.rej(new Error('connection lost'))}); pend.clear();
+  if(ws)try{ws.close()}catch(_){}
 }
-async function fetchDigits(sym,count){
-  if(S.demo) return demoDigits(count);
+function lost(why){
+  closeWS(); S.gen++;
+  setConn('','OFFLINE · '+why+' · retrying');
+  $('state').className='state wait'; $('state').textContent='Feed lost · do not trade';
+  $('big').className='big';
+  clearTimeout(S.retryTimer); S.retryTimer=setTimeout(goLive,4000);
+}
+async function goLive(){
+  if(S.connecting)return;
+  S.connecting=true; clearTimeout(S.retryTimer); stopDemo(); closeWS(); S.gen++; S.demo=false;
+  setConn('','connecting…');
+  let err='';
+  for(const url of [...new Set([$('wsurl').value.trim(),...FALLBACKS])].filter(Boolean)){
+    try{
+      S.ws=await openWS(url);
+      await send({ticks_history:S.sym,count:1,end:'latest',style:'ticks'}); // open is not enough: it must answer
+      S.connecting=false; setConn('live','LIVE · Deriv'); watch(S.sym); return;
+    }catch(e){ err=e.message; closeWS(); }
+  }
+  S.connecting=false; S.err=err;
+  setConn('','OFFLINE · '+err+' · retrying');
+  clearDisplay('Not connected to Deriv');
+  S.retryTimer=setTimeout(goLive,8000);
+}
+async function fetchHistory(sym,count){
+  if(S.demo) return {digits:demoDigits(count),epoch:0};
   const m=await send({ticks_history:sym,count,end:'latest',style:'ticks'});
   const pip=m.pip_size??2; S.pip[sym]=pip;
-  return m.history.prices.map(p=>Number(Number(p).toFixed(pip).slice(-1)));
+  const times=m.history.times||[];
+  return {digits:m.history.prices.map(p=>Number(Number(p).toFixed(pip).slice(-1))),epoch:Number(times[times.length-1]||0)};
+}
+function clearDisplay(msg){
+  S.digits=[]; S.pend=false;
+  $('big').textContent='–'; $('big').className='big';
+  $('state').className='state wait'; $('state').textContent=msg;
+  ['entries','paper','tape','hist','bt','recs','recTable'].forEach(id=>$(id).replaceChildren());
+  $('recInfo').textContent='waiting for live data'; $('verdict').textContent='Waiting for live data.';
 }
 function stopDemo(){if(S.demoTimer){clearInterval(S.demoTimer);S.demoTimer=null}}
 async function watch(sym){
   S.sym=sym; $('market').value=sym; $('liveSym').textContent=NAME[sym]+' · '+sym;
-  stopDemo(); S.pend=false; S.paper={w:0,l:0}; S.digits=[];
-  if(S.ws&&S.subId){try{S.ws.send(JSON.stringify({forget:S.subId}))}catch(_){} S.subId=null}
-  try{ S.digits=await fetchDigits(sym,HISTORY); }catch(e){ S.digits=demoDigits(HISTORY); }
-  S.hist[sym]=S.digits.slice();
-  renderAll();
-  if(S.demo){ S.demoTimer=setInterval(()=>pushDigit(rnd()),700); }
-  else { try{ await send({ticks:sym,subscribe:1}); }catch(e){} }
+  const gen=++S.gen; // any older watch() still waiting is now ignored
+  stopDemo(); S.paper={w:0,l:0}; S.lastEpoch=0; highlightRows();
+  clearDisplay(S.demo?'Loading':'Loading live ticks');
+  if(!S.demo&&(!S.ws||S.ws.readyState!==1))return;
+  try{
+    if(!S.demo) await send({forget_all:'ticks'}).catch(()=>{});
+    if(gen!==S.gen)return;
+    const h=await fetchHistory(sym,HISTORY);
+    if(gen!==S.gen)return;
+    S.digits=h.digits; S.lastTick=Date.now(); S.lastEpoch=h.epoch; S.hist[sym]=h.digits.slice();
+    renderAll();
+    if(S.demo) S.demoTimer=setInterval(()=>pushDigit(rnd()),700);
+    else { S.lastMsg=Date.now(); await send({ticks:sym,subscribe:1}); }
+  }catch(e){ if(gen===S.gen)clearDisplay('Cannot load '+NAME[sym]+': '+e.message); }
 }
 function onTick(t){
-  if(t.symbol!==S.sym)return;
+  if(t.symbol!==S.sym||!S.digits.length)return;
+  if(t.epoch&&t.epoch<=S.lastEpoch)return; // already in the history
+  S.lastEpoch=t.epoch||S.lastEpoch; S.lastTick=Date.now();
   const pip=t.pip_size??S.pip[t.symbol]??2;
   pushDigit(Number(Number(t.quote).toFixed(pip).slice(-1)));
 }
@@ -339,6 +382,11 @@ function pushDigit(d){
 }
 
 /* ---------- rendering ---------- */
+function rulesChanged(msg){
+  S.pend=false; S.paper={w:0,l:0}; S.scan=[];
+  $('scanOut').replaceChildren(el('div','empty',msg+' Press Scan best market to rank markets again.'));
+  renderAll();
+}
 function renderRule(){
   const [lo,hi]=lossRange(), s=lo===hi?String(lo):lo+'–'+hi;
   const sideTxt=S.side==='over'?'Over '+S.barrier:'Under '+S.barrier;
@@ -375,7 +423,7 @@ function renderLive(){
     c.append(cw,el('span',null,cnt[d]+'%'),el('span','d',d)); h.append(c);
   }
 }
-function renderAll(){ renderRule(); renderLive(); renderRecovery(); renderBacktest(); highlightRows(); }
+function renderAll(){ renderRule(); highlightRows(); if(!S.digits.length)return; renderLive(); renderRecovery(); renderBacktest(); }
 function renderBacktest(){
   const [lo,hi]=lossRange(), r=backtest(S.digits,lo,hi), base=1-lossProb();
   const bt=$('bt'); bt.replaceChildren();
@@ -445,24 +493,28 @@ function highlightRows(){ document.querySelectorAll('#scanOut tbody tr').forEach
 
 /* ---------- scan ---------- */
 async function scan(){
+  if(!S.demo&&(!S.ws||S.ws.readyState!==1)){$('scanOut').replaceChildren(el('div','empty','Not connected to Deriv yet. Wait for the LIVE badge, then scan.'));return}
   const btn=$('scan'); btn.disabled=true; const [lo,hi]=lossRange(); const rows=[];
+  const key=()=>[S.side,S.barrier,S.minOcc,S.maxRep].join(), started=key(); let failed=0;
   $('scanOut').replaceChildren(el('div','empty','Scanning…'));
   for(let i=0;i<MARKETS.length;i++){
     const [sym,name]=MARKETS[i]; btn.textContent='Scanning '+(i+1)+'/'+MARKETS.length;
     try{
-      const dg=await fetchDigits(sym,HISTORY); S.hist[sym]=dg;
+      const dg=(await fetchHistory(sym,HISTORY)).digits; S.hist[sym]=dg;
       const an=analyse(dg.slice(-WINDOW),lo,hi), ent=entriesOf(an);
       const occ=an.reduce((a,x)=>a+x.occ,0), rep=an.reduce((a,x)=>a+x.rep,0), bt=backtest(dg,lo,hi);
       const repRate=occ?rep/occ:1, n=hi-lo+1;
       const fit=Math.round(100*(0.6*ent.length/n+0.4*Math.max(0,1-repRate/lossProb())));
       rows.push({sym,name,ent,occ,rep,repRate,trades:bt.trades,rate:bt.trades?bt.wins/bt.trades:0,fit});
-    }catch(e){ rows.push({sym,name,ent:[],occ:0,rep:0,repRate:1,trades:0,rate:0,fit:0}); }
+    }catch(e){ failed++; }
   }
   rows.sort((a,b)=>b.ent.length-a.ent.length||a.repRate-b.repRate||b.fit-a.fit);
-  S.scan=rows; renderScan();
-  $('scanInfo').textContent='last 100 ticks per market · '+(S.demo?'simulated':'live')+' · '+new Date().toLocaleTimeString();
   btn.disabled=false; btn.textContent='Scan best market';
-  if(rows.length) watch(rows[0].sym);
+  if(started!==key()){$('scanOut').replaceChildren(el('div','empty','Rules changed during the scan. Scan again.'));return}
+  if(!rows.length){$('scanOut').replaceChildren(el('div','empty','Scan failed: no market returned data. Check the connection badge.'));return}
+  S.scan=rows; renderScan();
+  $('scanInfo').textContent='last 100 ticks per market · '+(S.demo?'simulated':'live')+(failed?' · '+failed+' failed':'')+' · '+new Date().toLocaleTimeString();
+  watch(rows[0].sym);
 }
 
 /* ---------- wiring ---------- */
@@ -475,19 +527,25 @@ function fillBarrier(){
 function setSide(s){
   S.side=s; S.barrier=s==='over'?1:8;
   $('sideOver').setAttribute('aria-pressed',s==='over'); $('sideUnder').setAttribute('aria-pressed',s==='under');
-  fillBarrier(); S.scan=[]; $('scanOut').replaceChildren(el('div','empty','Side changed. Press Scan best market to rank markets for '+(s==='over'?'Over':'Under')+' '+S.barrier+'.'));
-  renderAll();
+  fillBarrier(); rulesChanged('Side changed.');
 }
 MARKETS.forEach(([s,n])=>{const o=el('option',null,n+' · '+s);o.value=s;$('market').append(o)});
 $('market').value=S.sym;
 $('sideOver').addEventListener('click',()=>setSide('over'));
 $('sideUnder').addEventListener('click',()=>setSide('under'));
-$('barrier').addEventListener('change',e=>{S.barrier=Number(e.target.value);S.scan=[];$('scanOut').replaceChildren(el('div','empty','Barrier changed. Press Scan best market to rank markets again.'));renderAll()});
+$('barrier').addEventListener('change',e=>{S.barrier=Number(e.target.value);rulesChanged('Barrier changed.')});
 $('market').addEventListener('change',e=>watch(e.target.value));
-$('minOcc').addEventListener('change',e=>{S.minOcc=Math.max(1,Number(e.target.value)||1);renderAll()});
-$('maxRep').addEventListener('change',e=>{S.maxRep=Math.max(0,Number(e.target.value)||0);renderAll()});
+$('minOcc').addEventListener('change',e=>{S.minOcc=Math.max(1,Number(e.target.value)||1);rulesChanged('Entry rules changed.')});
+$('maxRep').addEventListener('change',e=>{S.maxRep=Math.max(0,Number(e.target.value)||0);rulesChanged('Entry rules changed.')});
 $('scan').addEventListener('click',scan);
 $('retry').addEventListener('click',goLive);
+$('wsurl').addEventListener('change',goLive);
+// stalled feed (phone slept, network switched): reconnect. Also keeps the socket alive.
+setInterval(()=>{
+  if(S.demo||S.connecting||!S.ws)return;
+  if(Date.now()-S.lastMsg>15000)lost('feed stalled'); else send({ping:1}).catch(()=>{});
+},5000);
+setInterval(()=>{ if(!S.demo&&S.ws&&!S.connecting&&S.digits.length&&Date.now()-S.lastTick>20000)lost('no new ticks') },5000);
 fillBarrier(); renderRule();
 window.__radar={S,analyse,backtest,recoveryTable,entriesOf};
 const forceDemo=/[?&]demo/.test(location.search);
