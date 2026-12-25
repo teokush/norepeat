@@ -175,6 +175,7 @@ footer{color:var(--faint);font-size:12px;max-width:90ch}
     </div>
   </details>
   <p class="hint" id="rule"></p>
+  <p class="hint mono" id="diag"></p>
 </section>
 
 <div class="cols">
@@ -320,17 +321,18 @@ async function goLive(){
   if(S.connecting)return;
   S.connecting=true; clearTimeout(S.retryTimer); stopDemo(); closeWS(); S.gen++; S.demo=false;
   setConn('','connecting…');
-  let err='';
+  let err=''; const log=[]; $('diag').textContent='';
   for(const url of [...new Set([$('wsurl').value.trim(),...FALLBACKS])].filter(Boolean)){
     try{
       S.ws=await openWS(url);
-      await send({ticks_history:S.sym,count:1,end:'latest',style:'ticks'}); // open is not enough: it must answer
+      await send({ping:1}); // open is not enough: it must answer
       S.connecting=false; setConn('live','LIVE · Deriv'); watch(S.sym); return;
-    }catch(e){ err=e.message; closeWS(); }
+    }catch(e){ err=e.message; log.push(url.split('/')[2]+': '+e.message); closeWS(); }
   }
   S.connecting=false; S.err=err;
   setConn('','OFFLINE · '+err+' · retrying');
   clearDisplay('Not connected to Deriv');
+  $('diag').textContent='Version 3 · '+(navigator.onLine?'':'this device reports no internet · ')+log.join(' | ');
   S.retryTimer=setTimeout(goLive,8000);
 }
 async function fetchHistory(sym,count){
